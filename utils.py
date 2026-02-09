@@ -169,18 +169,33 @@ def jbot_loss(cls_s, cls_t, patch_s, patch_t, mask_bool, center_cls, center_patc
     return loss_cls + loss_tok, loss_cls, loss_tok
 
 class EtaPhiHint(keras.layers.Layer):
-    def __init__(self, d_model, hidden=0, **kwargs):
+    def __init__(self, d_model, hidden=0, use_lorentz=False, **kwargs):
         super().__init__(**kwargs)
+        self.d_model = d_model
+        self.use_lorentz = use_lorentz
+        if use_lorentz:
+            if d_model % 4 != 0:
+                raise ValueError("d_model must be divisible by 4 for Lorentz channels.")
+            self.channels = d_model // 4
+            out_dim = self.channels
+        else:
+            out_dim = d_model
         if hidden and hidden > 0:
             self.net = keras.Sequential([
                 Dense(hidden, activation="gelu"),
-                Dense(d_model),
+                Dense(out_dim),
             ])
         else:
-            self.net = Dense(d_model)
+            self.net = Dense(out_dim)
 
-    def call(self, eta_phi): # eta_phi: (B,30,2)
-        return self.net(eta_phi) # (B,30,d_model)
+    def call(self, inputs):
+        if self.use_lorentz:
+            vec = eta_phi_pt_to_4vec(inputs)
+            norm = minkowski_norm(vec)[..., None]
+            scales = self.net(norm)
+            vec = vec[:, :, None, :] * scales[..., None]
+            return tf.reshape(vec, (tf.shape(inputs)[0], tf.shape(inputs)[1], self.d_model))
+        return self.net(inputs)
 
 @tf.function
 def koleo_loss_cls(cls, eps=1e-8):
@@ -216,9 +231,10 @@ def train_jbot(x_train, epochs, batch_size, optimizer, base_lr, warmup_epochs, e
     blocks = [student.get_layer(f"block_{i}") for i in range(n_layers)]
 
     hint_enc = None
+    use_lorentz = getattr(student, "use_lorentz", False)
     if use_hint:
         d_model_local = int(token_emb_layer.units) # matches token embedding dim
-        hint_enc = EtaPhiHint(d_model_local, hidden=hint_hidden, name="eta_phi_hint")
+        hint_enc = EtaPhiHint(d_model_local, hidden=hint_hidden, use_lorentz=use_lorentz, name="eta_phi_hint")
 
     def ema_update(ema_tau=ema_tau):
         for s, t in zip(student.weights, teacher.weights):
@@ -237,7 +253,7 @@ def train_jbot(x_train, epochs, batch_size, optimizer, base_lr, warmup_epochs, e
         mask_v = tf_make_masks_pt_ratio(jet_v, p_mask=mask_prob, ratio_range=mask_ratio_range)
 
         with tf.GradientTape() as tape:
-            # student: replace masked positions with the learnable mask token
+            # student: replace masked positions with a zero mask token
             emb_u = token_emb_layer(jet_u)
             emb_v = token_emb_layer(jet_v)
             emb_u_masked = masker(emb_u, mask_u)
@@ -245,8 +261,12 @@ def train_jbot(x_train, epochs, batch_size, optimizer, base_lr, warmup_epochs, e
 
             # add eta/phi hints only on masked tokens (no backbone change)
             if use_hint:
-                hint_u = hint_enc(jet_u[..., :2]) # (B,30,d_model)
-                hint_v = hint_enc(jet_v[..., :2])
+                if use_lorentz:
+                    hint_u = hint_enc(jet_u) # (B,30,d_model)
+                    hint_v = hint_enc(jet_v)
+                else:
+                    hint_u = hint_enc(jet_u[..., :2]) # (B,30,d_model)
+                    hint_v = hint_enc(jet_v[..., :2])
                 mu = tf.cast(mask_u, emb_u_masked.dtype)[..., None]
                 mv = tf.cast(mask_v, emb_v_masked.dtype)[..., None]
                 emb_u_masked = emb_u_masked + hint_u * mu
@@ -706,5 +726,3 @@ def scan_finetune_lr_decay(
             print(f"base_lr={base_lr:.0e}  decay={decay:.2f}  test_acc={acc:.4f}\n")
             
     backbone_pretrain.set_weights(init_w)
-
-
